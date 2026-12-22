@@ -1,180 +1,93 @@
-
-<!DOCTYPE html>
-<html lang="ko">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>GestureSynth</title>
-
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
-
-<style>
-body {
-  margin: 0;
-  background: #101020;
-  color: white;
-  font-family: sans-serif;
-  text-align: center;
-  padding: 25px 12px;
+// 화면에 보이는 거울 기준 좌표(mx: 0=왼쪽, 1=오른쪽 / my: 0=위, 1=아래)로 변환
+function getMirrorLandmarks(hand) {
+  return hand.map((p) => ({
+    x: 1 - p.x,
+    y: p.y,
+    z: p.z
+  }));
 }
-h1 { color: #a78bfa; }
-p { color: #c4b5fd; }
-.container {
-  max-width: 600px;
-  margin: auto;
+
+function dist2D(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
-canvas {
-  width: 100%;
-  border-radius: 18px;
-  background: #22223a;
+
+// 손가락 펴짐 여부 (손목 0번 기준 TIP이 PIP보다 멀면 펴짐)
+function isFingerExtended(m, mcpIdx, pipIdx, tipIdx) {
+  const wristToTip = dist2D(m[0], m[tipIdx]);
+  const wristToPip = dist2D(m[0], m[pipIdx]);
+  const mcpToTip = dist2D(m[mcpIdx], m[tipIdx]);
+  const mcpToPip = dist2D(m[mcpIdx], m[pipIdx]);
+  return wristToTip > wristToPip * 1.12 && mcpToTip > mcpToPip * 1.15;
 }
-button {
-  background: #8b5cf6;
-  color: white;
-  border: none;
-  padding: 15px 25px;
-  border-radius: 12px;
-  font-size: 17px;
-  margin: 12px;
+
+// 엄지 펴짐 여부 (검지 뿌리 5번 및 소지 뿌리 17번 기준)
+function isThumbExtended(m) {
+  const palmScale = Math.max(dist2D(m[0], m[9]), 0.05);
+  return dist2D(m[4], m[5]) > palmScale * 0.55 && dist2D(m[4], m[17]) > palmScale * 0.85;
 }
-#result {
-  font-size: 30px;
-  margin: 20px;
+
+// 손가락 끝이 향하는 주 방향('UP' | 'DOWN' | 'LEFT' | 'RIGHT')
+function getFingerDirection(m, mcpIdx, tipIdx) {
+  const dx = m[tipIdx].x - m[mcpIdx].x;
+  const dy = m[tipIdx].y - m[mcpIdx].y;
+
+  if (Math.abs(dy) >= Math.abs(dx)) {
+    return dy < 0 ? "UP" : "DOWN";
+  }
+  return dx < 0 ? "LEFT" : "RIGHT";
 }
-</style>
-</head>
 
-<body>
-<div class="container">
+function detectJamo(rawHand) {
+  const m = getMirrorLandmarks(rawHand);
+  const palmScale = Math.max(dist2D(m[0], m[9]), 0.05);
 
-<h1>GestureSynth</h1>
-<p>손동작으로 소리를 만들어 보세요</p>
+  const thumb = isThumbExtended(m);
+  const index = isFingerExtended(m, 5, 6, 8);
+  const middle = isFingerExtended(m, 9, 10, 12);
+  const ring = isFingerExtended(m, 13, 14, 16);
+  const pinky = isFingerExtended(m, 17, 18, 20);
 
-<video id="video" playsinline style="display:none"></video>
-<canvas id="canvas" width="640" height="480"></canvas>
+  const indexDir = getFingerDirection(m, 5, 8);
+  const middleDir = getFingerDirection(m, 9, 12);
+  const indexMiddleGap = dist2D(m[8], m[12]) / palmScale;
+  const thumbIndexTouch = dist2D(m[4], m[8]) < palmScale * 0.34;
 
-<div id="result">손을 카메라에 보여주세요</div>
+  // ㅇ: 엄지+검지 끝 맞댐 + 나머지 손가락 펴짐/세움
+  if (thumbIndexTouch && middle && ring && pinky) return "ㅇ";
 
-<button id="start">카메라 시작</button>
-<button id="sound">소리 켜기</button>
+  // ㅎ: 엄지 위로 세움 + 나머지 접음
+  if (thumb && !index && !middle && !ring && !pinky && m[4].y < m[3].y) return "ㅎ";
 
-<p id="status">대기 중</p>
+  // ㄴ: 엄지 + 검지 펴짐
+  if (thumb && index && !middle && !ring && !pinky && !thumbIndexTouch) return "ㄴ";
 
-</div>
+  // ㅏ: 검지만 위로 세움
+  if (!thumb && index && !middle && !ring && !pinky && indexDir === "UP") return "ㅏ";
 
-<script>
-const video = document.getElementById("video");
-const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d");
-
-let audio;
-let oscillator;
-let soundOn = false;
-
-document.getElementById("sound").onclick = () => {
-  if (!audio) {
-    audio = new AudioContext();
-    oscillator = audio.createOscillator();
-    const gain = audio.createGain();
-
-    oscillator.type = "sine";
-    oscillator.frequency.value = 440;
-    gain.gain.value = 0.04;
-
-    oscillator.connect(gain);
-    gain.connect(audio.destination);
-    oscillator.start();
+  // ㄱ / ㅋ: 검지만 펴짐(아래/옆 방향) — 검지 끝이 아래면 ㅋ, 옆/비틀림이면 ㄱ 쪽으로 구분
+  if (!thumb && index && !middle && !ring && !pinky) {
+    return indexDir === "DOWN" ? "ㅋ" : "ㄱ";
   }
 
-  audio.resume();
-  soundOn = !soundOn;
-  document.getElementById("sound").textContent =
-    soundOn ? "소리 끄기" : "소리 켜기";
-
-  oscillator && (oscillator.frequency.value = soundOn ? 440 : 0);
-};
-
-const hands = new Hands({
-  locateFile: (file) =>
-    `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
-});
-
-hands.setOptions({
-  maxNumHands: 1,
-  modelComplexity: 1,
-  minDetectionConfidence: 0.6,
-  minTrackingConfidence: 0.6
-});
-
-hands.onResults(results => {
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  ctx.save();
-  ctx.translate(canvas.width, 0);
-  ctx.scale(-1, 1);
-  ctx.drawImage(results.image, 0, 0, 640, 480);
-
-  if (results.multiHandLandmarks.length > 0) {
-    const hand = results.multiHandLandmarks[0];
-
-    drawConnectors(ctx, hand, HAND_CONNECTIONS, {
-      color: "#a78bfa",
-      lineWidth: 4
-    });
-
-    drawLandmarks(ctx, hand, {
-      color: "#ffffff",
-      lineWidth: 2,
-      radius: 5
-    });
-
-    const x = hand[9].x;
-    const y = hand[9].y;
-
-    document.getElementById("result").textContent =
-      "손 인식 성공!";
-
-    if (soundOn && oscillator) {
-      oscillator.frequency.value = 200 + (1-y) * 800;
-    }
-
-    document.getElementById("status").textContent =
-      "손 위치 X: " + x.toFixed(2) +
-      " / Y: " + y.toFixed(2);
-
-  } else {
-    document.getElementById("result").textContent =
-      "손을 찾을 수 없습니다";
+  // ㄷ / ㅈ: 검지+중지 펴짐 — 벌어진 정도와 방향으로 구분
+  if (!thumb && index && middle && !ring && !pinky) {
+    if (indexDir === "DOWN" || middleDir === "DOWN") return "ㅈ";
+    return indexMiddleGap > 0.22 ? "ㄷ" : "ㅅ";
   }
 
-  ctx.restore();
-});
+  // ㅊ: 검지+중지+약지 펴짐
+  if (!thumb && index && middle && ring && !pinky) return "ㅊ";
 
-document.getElementById("start").onclick = async () => {
-  try {
-    document.getElementById("status").textContent =
-      "카메라 연결 중...";
-
-    const camera = new Camera(video, {
-      onFrame: async () => {
-        await hands.send({image: video});
-      },
-      width: 640,
-      height: 480
-    });
-
-    await camera.start();
-
-    document.getElementById("status").textContent =
-      "카메라 작동 중";
-
-  } catch (error) {
-    document.getElementById("status").textContent =
-      "카메라 오류: " + error.message;
+  // ㄹ / ㅂ: 4손가락 펴짐 (엄지 접힘) — 옆으로 뻗으면 ㄹ, 위로 모이면 ㅂ
+  if (!thumb && index && middle && ring && pinky) {
+    const horizontalSpread = Math.abs(m[8].x - m[5].x) > Math.abs(m[8].y - m[5].y);
+    return horizontalSpread ? "ㄹ" : "ㅂ";
   }
-};
-</script>
-</body>
-</html>
+
+  // ㅣ: 새끼손가락만 위로 세움 (검지·중지·약지는 접음)
+  if (!index && !middle && !ring && pinky && getFingerDirection(m, 17, 20) === "UP") {
+    return "ㅣ";
+  }
+
+  return null;
+}
